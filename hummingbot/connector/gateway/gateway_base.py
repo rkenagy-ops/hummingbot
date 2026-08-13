@@ -68,6 +68,10 @@ class GatewayBase(ConnectorBase):
 
     POLL_INTERVAL = 1.0
     BALANCE_POLL_INTERVAL = 60.0  # Update balances every 60 seconds
+    # How long an order's transaction may poll as NOT_FOUND before the misses count
+    # toward the tracker's lost-order limit. Must exceed Solana's blockhash validity
+    # window (~90s): within it, not-found can still mean "in flight".
+    TX_NOT_FOUND_DEADLINE = 120.0
     APPROVAL_ORDER_ID_PATTERN = re.compile(r"approve-(\w+)-(\w+)")
 
     _connector_name: str
@@ -676,6 +680,7 @@ class GatewayBase(ConnectorBase):
         operation: Callable[[], T],
         operation_name: str,
         max_retries: int = 10,
+        retry_delay: float = 1.0,
     ) -> T:
         """
         Execute a gateway operation with retry logic for timeout errors.
@@ -684,11 +689,16 @@ class GatewayBase(ConnectorBase):
         - TRANSACTION_TIMEOUT errors (exception from Gateway)
         - Pending/unconfirmed transactions (status != 1 in response)
 
-        Does NOT retry on: SIMULATION_FAILED, INSUFFICIENT_BALANCE, etc.
+        Does NOT retry on operation errors (SIMULATION_FAILED, SLIPPAGE_EXCEEDED,
+        INSUFFICIENT_BALANCE, ...): what a failure means for the operation is the
+        caller's decision, not the transport's. The LP executor's CLOSING loop, for
+        example, owns close retries and passes max_retries=0 for a single attempt
+        per re-entry.
 
         :param operation: Async callable that performs the gateway operation
         :param operation_name: Description for logging (e.g., "execute swap")
         :param max_retries: Maximum number of retry attempts for timeout errors
+        :param retry_delay: Seconds to sleep between retry attempts
         :return: Result from the operation
         :raises: Original exception if non-retryable or max retries exceeded
         """
@@ -708,11 +718,13 @@ class GatewayBase(ConnectorBase):
                         # Transaction confirmed - success
                         return result
                     elif status == -1:
-                        # Transaction not confirmed (failed on-chain) - don't retry
+                        # Transaction landed but failed on-chain. Typed so the caller
+                        # can decide what it means for its operation; never retried
+                        # here since re-submitting e.g. a swap can double-spend.
                         self.logger().error(
                             f"{operation_name} FAILED: Transaction {signature} not confirmed on-chain."
                         )
-                        raise Exception(f"Transaction {signature} not confirmed on-chain")
+                        raise Exception(f"Transaction {signature} not confirmed on-chain [code: TX_NOT_CONFIRMED]")
                     elif status == 0:
                         # Transaction pending - retry (may still confirm)
                         current_retries += 1
@@ -727,6 +739,7 @@ class GatewayBase(ConnectorBase):
                             f"{operation_name} transaction pending (retry {current_retries}/{max_retries}). "
                             f"Signature: {signature}. Retrying..."
                         )
+                        await asyncio.sleep(retry_delay)
                         continue  # Retry
                     else:
                         # Unknown status, return as-is
@@ -747,9 +760,9 @@ class GatewayBase(ConnectorBase):
                 elif action == RetryAction.RETRY:
                     current_retries += 1
                     self.logger().warning(
-                        f"{operation_name} timeout (retry {current_retries}/{max_retries}). "
-                        "Chain may be congested. Retrying..."
+                        f"{operation_name} error (retry {current_retries}/{max_retries}): {e}. Retrying..."
                     )
+                    await asyncio.sleep(retry_delay)
                     # Continue to next iteration
 
     def _classify_error(
@@ -922,6 +935,19 @@ class GatewayBase(ConnectorBase):
             # Check if transaction is still pending
             elif tx_status == TransactionStatus.PENDING.value:
                 pass
+
+            # Transaction unknown to the chain. Transient right after submission
+            # (propagation lag), but terminal once old enough that the transaction
+            # can no longer land — without this, a dropped transaction polls as
+            # pending forever and the order never resolves.
+            elif tx_status == TransactionStatus.NOT_FOUND.value:
+                if self.current_timestamp - tracked_order.creation_timestamp > self.TX_NOT_FOUND_DEADLINE:
+                    self.logger().warning(
+                        f"Transaction {tracked_order.exchange_order_id} for order "
+                        f"{tracked_order.client_order_id} still not found on-chain more than "
+                        f"{self.TX_NOT_FOUND_DEADLINE:.0f}s after order creation; counting toward lost-order limit."
+                    )
+                    await self._order_tracker.process_order_not_found(tracked_order.client_order_id)
 
             # Transaction failed
             elif tx_status == TransactionStatus.FAILED.value:
